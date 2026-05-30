@@ -39,6 +39,41 @@ describe("api", () => {
     expect(response.json().code).toBe("PRICE_RULE_FAILED");
   });
 
+  it("logs in with email verification before applying member pricing", async () => {
+    const app = buildApp();
+    const sent = await app.inject({
+      method: "POST",
+      url: "/api/auth/email-verification",
+      payload: { email: "Buyer@Test.COM" }
+    });
+    expect(sent.statusCode).toBe(200);
+    expect(sent.json().devCode).toMatch(/^\d{6}$/);
+
+    const badLogin = await app.inject({
+      method: "POST",
+      url: "/api/auth/email-login",
+      payload: { email: "buyer@test.com", verificationCode: "000000" }
+    });
+    expect(badLogin.statusCode).toBe(400);
+    expect(badLogin.json().code).toBe("VERIFICATION_CODE_INVALID");
+
+    const login = await app.inject({
+      method: "POST",
+      url: "/api/auth/email-login",
+      payload: { email: "buyer@test.com", verificationCode: sent.json().devCode }
+    });
+    expect(login.statusCode).toBe(200);
+    expect(login.json().user).toMatchObject({ email: "buyer@test.com", role: "member" });
+
+    const quote = await app.inject({
+      method: "POST",
+      url: "/api/user/orders/quote",
+      headers: { "x-user-id": login.json().user.userId },
+      payload: { shopId: "shop-3", agentProductId: "ap-3" }
+    });
+    expect(quote.json()).toMatchObject({ paidAmountCents: "17860" });
+  });
+
   it("deduplicates mock payment callbacks", async () => {
     const app = buildApp();
     const created = await app.inject({
@@ -1042,6 +1077,157 @@ describe("api", () => {
     expect(response.json().message).toMatch(/x-agent-id/);
   });
 
+  it("runs controlled three-tier supply with upstream price isolation", async () => {
+    const app = buildApp();
+    const operatorHeaders = { "x-admin-id": "operator-1", "x-admin-role": "operator" };
+    const financeHeaders = { "x-admin-id": "finance-1", "x-admin-role": "finance" };
+    const quote = await app.inject({
+      method: "POST",
+      url: "/api/user/orders/quote",
+      headers: { "x-user-id": "three-tier-user" },
+      payload: { shopId: "shop-3", agentProductId: "ap-3" }
+    });
+    expect(quote.statusCode).toBe(200);
+    expect(quote.json()).toMatchObject({ paidAmountCents: "18800", salePriceCents: "18800" });
+
+    const memberQuote = await app.inject({
+      method: "POST",
+      url: "/api/user/orders/quote",
+      headers: { "x-user-id": "member-three-tier-user" },
+      payload: { shopId: "shop-3", agentProductId: "ap-3" }
+    });
+    expect(memberQuote.json()).toMatchObject({ paidAmountCents: "17860", salePriceCents: "17860" });
+
+    const order = await app.inject({
+      method: "POST",
+      url: "/api/user/orders",
+      headers: { "x-user-id": "member-three-tier-user" },
+      payload: { shopId: "shop-3", agentProductId: "ap-3", clientPaidAmountCents: "17860" }
+    });
+    expect(order.statusCode).toBe(200);
+    expect(order.json()).toMatchObject({ salesChannelType: "three_tier", paidAmountCents: "17860" });
+    expect(JSON.stringify(order.json())).not.toMatch(/firstTierIncomeCents|secondTierIncomeCents|thirdTierIncomeCents|firstResellSupplyPriceCents|secondResellSupplyPriceCents|resellSupplyPriceCents|commission|返佣/);
+
+    await app.inject({
+      method: "POST",
+      url: "/api/callbacks/payments/mock",
+      payload: {
+        channel: "mock",
+        channelTradeNo: "trade-three-tier",
+        orderNo: order.json().orderNo,
+        amountCents: "17860"
+      }
+    });
+    await app.inject({
+      method: "POST",
+      url: `/api/admin/fulfillment/${order.json().orderNo}`,
+      headers: operatorHeaders,
+      payload: { status: "success", attemptNo: 1, evidence: "three-tier-manual" }
+    });
+
+    const firstTierSettlement = await app.inject({
+      method: "POST",
+      url: "/api/admin/settlements/generate",
+      headers: financeHeaders,
+      payload: { agentId: "agent-1", now: "2030-01-01T00:00:00.000Z", batchNo: "three-tier-first" }
+    });
+    expect(firstTierSettlement.json().items[0]).toMatchObject({
+      orderId: order.json().orderNo,
+      settlementRole: "first_tier",
+      agentIncomeCents: "1000"
+    });
+
+    const secondTierSettlement = await app.inject({
+      method: "POST",
+      url: "/api/admin/settlements/generate",
+      headers: financeHeaders,
+      payload: { agentId: "agent-2", now: "2030-01-01T00:00:00.000Z", batchNo: "three-tier-second" }
+    });
+    expect(secondTierSettlement.json().items[0]).toMatchObject({
+      orderId: order.json().orderNo,
+      settlementRole: "second_tier",
+      agentIncomeCents: "2000"
+    });
+
+    const thirdTierSettlement = await app.inject({
+      method: "POST",
+      url: "/api/admin/settlements/generate",
+      headers: financeHeaders,
+      payload: { agentId: "agent-3", now: "2030-01-01T00:00:00.000Z", batchNo: "three-tier-third" }
+    });
+    expect(thirdTierSettlement.json().items[0]).toMatchObject({
+      orderId: order.json().orderNo,
+      settlementRole: "third_tier",
+      agentIncomeCents: "4771"
+    });
+  });
+
+  it("lets agents create invite codes and set direct downstream supply prices only", async () => {
+    const app = buildApp();
+    const firstInvite = await app.inject({
+      method: "POST",
+      url: "/api/agent/channels/invite-codes",
+      headers: { "x-agent-id": "agent-1", "x-shop-id": "shop-1" },
+      payload: { targetTier: "tier_2" }
+    });
+    expect(firstInvite.statusCode).toBe(200);
+    expect(firstInvite.json()).toMatchObject({ ownerAgentId: "agent-1", allowedTargetTier: "tier_2", status: "active" });
+
+    const applied = await app.inject({
+      method: "POST",
+      url: "/api/agent/channels/invite-codes/apply",
+      headers: { "x-agent-id": "agent-new", "x-shop-id": "shop-new" },
+      payload: { code: firstInvite.json().code }
+    });
+    expect(applied.statusCode).toBe(200);
+    expect(applied.json().relation).toMatchObject({ firstTierAgentId: "agent-1", secondTierAgentId: "agent-new", status: "active" });
+
+    const secondInvite = await app.inject({
+      method: "POST",
+      url: "/api/agent/channels/invite-codes",
+      headers: { "x-agent-id": "agent-2", "x-shop-id": "shop-2" },
+      payload: { targetTier: "tier_3" }
+    });
+    expect(secondInvite.statusCode).toBe(200);
+    expect(secondInvite.json()).toMatchObject({ ownerAgentId: "agent-2", allowedTargetTier: "tier_3", status: "active" });
+
+    const thirdInvite = await app.inject({
+      method: "POST",
+      url: "/api/agent/channels/invite-codes",
+      headers: { "x-agent-id": "agent-3", "x-shop-id": "shop-3" },
+      payload: { targetTier: "tier_3" }
+    });
+    expect(thirdInvite.statusCode).toBe(400);
+    expect(thirdInvite.json().code).toBe("INVITE_CODE_RULE_FAILED");
+
+    const firstOffer = await app.inject({
+      method: "POST",
+      url: "/api/agent/channels/offers",
+      headers: { "x-agent-id": "agent-1", "x-shop-id": "shop-1" },
+      payload: { downstreamAgentId: "agent-2", platformProductId: "prod-1", resellSupplyPriceCents: "11200" }
+    });
+    expect(firstOffer.statusCode).toBe(200);
+    expect(firstOffer.json()).toMatchObject({ channelRelationId: "channel-rel-1", resellSupplyPriceCents: "11200" });
+
+    const invalidSecondOffer = await app.inject({
+      method: "POST",
+      url: "/api/agent/channels/offers",
+      headers: { "x-agent-id": "agent-2", "x-shop-id": "shop-2" },
+      payload: { downstreamAgentId: "agent-3", platformProductId: "prod-1", resellSupplyPriceCents: "11199" }
+    });
+    expect(invalidSecondOffer.statusCode).toBe(400);
+    expect(invalidSecondOffer.json().code).toBe("PRICE_RULE_FAILED");
+
+    const secondOffer = await app.inject({
+      method: "POST",
+      url: "/api/agent/channels/offers",
+      headers: { "x-agent-id": "agent-2", "x-shop-id": "shop-2" },
+      payload: { downstreamAgentId: "agent-3", platformProductId: "prod-1", resellSupplyPriceCents: "13200" }
+    });
+    expect(secondOffer.statusCode).toBe(200);
+    expect(secondOffer.json()).toMatchObject({ channelRelationId: "channel-rel-2", resellSupplyPriceCents: "13200" });
+  });
+
   it("does not partially apply failed batch product selection", async () => {
     const app = buildApp();
     const before = await app.inject({
@@ -1162,5 +1348,54 @@ describe("api", () => {
 
     const issuedForOrder = codes.json().filter((code: { orderNo?: string }) => code.orderNo === order.json().orderNo);
     expect(issuedForOrder).toHaveLength(2);
+  });
+
+  it("limits storefront visibility by visitor and test tier accounts", async () => {
+    const app = buildApp();
+
+    const visitor = await app.inject({ method: "GET", url: "/api/user/shop-access" });
+    expect(visitor.json()).toMatchObject({
+      role: "consumer",
+      defaultShopId: "shop-3",
+      shops: [{ id: "shop-3" }]
+    });
+
+    async function login(email: string) {
+      const sent = await app.inject({
+        method: "POST",
+        url: "/api/auth/email-verification",
+        payload: { email }
+      });
+      return app.inject({
+        method: "POST",
+        url: "/api/auth/email-login",
+        payload: { email, verificationCode: sent.json().devCode }
+      });
+    }
+
+    const firstTier = await login("agent1@tosell.test");
+    const secondTier = await login("agent2@tosell.test");
+    const thirdTier = await login("agent3@tosell.test");
+
+    const firstTierAccess = await app.inject({
+      method: "GET",
+      url: "/api/user/shop-access",
+      headers: { "x-user-id": firstTier.json().user.userId }
+    });
+    expect(firstTierAccess.json()).toMatchObject({ role: "first_tier", defaultShopId: "shop-platform", shops: [{ id: "shop-platform" }] });
+
+    const secondTierAccess = await app.inject({
+      method: "GET",
+      url: "/api/user/shop-access",
+      headers: { "x-user-id": secondTier.json().user.userId }
+    });
+    expect(secondTierAccess.json()).toMatchObject({ role: "second_tier", defaultShopId: "shop-1", shops: [{ id: "shop-1" }] });
+
+    const thirdTierAccess = await app.inject({
+      method: "GET",
+      url: "/api/user/shop-access",
+      headers: { "x-user-id": thirdTier.json().user.userId }
+    });
+    expect(thirdTierAccess.json()).toMatchObject({ role: "third_tier", defaultShopId: "shop-2", shops: [{ id: "shop-2" }] });
   });
 });

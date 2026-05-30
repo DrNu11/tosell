@@ -35,10 +35,33 @@ function adminHeaders(role: AdminRole): Record<string, string> {
   };
 }
 
-const agentHeaders = {
-  "x-agent-id": "agent-1",
-  "x-shop-id": "shop-1"
-};
+export const agentProfiles = [
+  { label: "一级代理 A", agentId: "agent-1", shopId: "shop-1", tier: "一级", shopName: "代理 A 小店" },
+  { label: "二级代理 B", agentId: "agent-2", shopId: "shop-2", tier: "二级", shopName: "代理 B 小店" },
+  { label: "三级代理 C", agentId: "agent-3", shopId: "shop-3", tier: "三级", shopName: "代理 C 三级小店" }
+];
+
+export type AgentProfile = typeof agentProfiles[number];
+
+export function getCurrentAgentProfile(): AgentProfile {
+  const agentId = localStorage.getItem("tosell_admin_agent_id") ?? "agent-1";
+  return agentProfiles.find((profile) => profile.agentId === agentId) ?? agentProfiles[0];
+}
+
+export function setCurrentAgentProfile(agentId: string): AgentProfile {
+  const profile = agentProfiles.find((candidate) => candidate.agentId === agentId) ?? agentProfiles[0];
+  localStorage.setItem("tosell_admin_agent_id", profile.agentId);
+  localStorage.setItem("tosell_admin_shop_id", profile.shopId);
+  return profile;
+}
+
+function agentHeaders(): Record<string, string> {
+  const profile = getCurrentAgentProfile();
+  return {
+    "x-agent-id": profile.agentId,
+    "x-shop-id": profile.shopId
+  };
+}
 
 const userHeaders = {
   "x-user-id": "user-1"
@@ -51,7 +74,7 @@ export const api = {
     headers: adminHeaders("finance")
   }),
   agentDashboard: () => request<JsonRecord>("/api/agent/dashboard", {
-    headers: agentHeaders
+    headers: agentHeaders()
   }),
   riskDashboard: () => request<JsonRecord>("/api/admin/risk-dashboard", {
     headers: adminHeaders("operator")
@@ -91,6 +114,22 @@ export const api = {
   }),
   adminChannels: () => request<JsonRecord>("/api/admin/channels", {
     headers: adminHeaders("operator")
+  }),
+  agentChannelContext: () => request<JsonRecord>("/api/agent/channels/context", {
+    headers: agentHeaders()
+  }),
+  agentInviteCodes: () => request<JsonRecord[]>("/api/agent/channels/invite-codes", {
+    headers: agentHeaders()
+  }),
+  createAgentInviteCode: (targetTier: "tier_2" | "tier_3") => request<JsonRecord>("/api/agent/channels/invite-codes", {
+    method: "POST",
+    headers: agentHeaders(),
+    body: { targetTier, maxUses: 10 }
+  }),
+  upsertAgentChannelOffer: (downstreamAgentId: string, platformProductId: string, resellSupplyPriceCents: string) => request<JsonRecord>("/api/agent/channels/offers", {
+    method: "POST",
+    headers: agentHeaders(),
+    body: { downstreamAgentId, platformProductId, resellSupplyPriceCents, status: "listed" }
   }),
   createChannelRelation: () => request<JsonRecord>("/api/admin/channels/relations", {
     method: "POST",
@@ -260,11 +299,11 @@ export const api = {
     }
   }),
   agentShop: () => request<JsonRecord>("/api/agent/shop", {
-    headers: agentHeaders
+    headers: agentHeaders()
   }),
   saveShopDecor: () => request<JsonRecord>("/api/agent/shop/decor", {
     method: "PATCH",
-    headers: agentHeaders,
+    headers: agentHeaders(),
     body: {
       themeColor: "#00aa88",
       bannerUrl: "https://example.test/banner.png",
@@ -274,16 +313,16 @@ export const api = {
   }),
   saveAgentShop: (name: string, announcement: string, customerServiceWechat = "agent_a_service", customerServiceQrUrl = "https://example.test/qr-agent-a.png") => request<JsonRecord>("/api/agent/shop", {
     method: "PATCH",
-    headers: agentHeaders,
+    headers: agentHeaders(),
     body: { name, announcement, customerServiceWechat, customerServiceQrUrl }
   }),
   submitAgentApplication: () => request<JsonRecord>("/api/agent/applications", {
     method: "POST",
-    headers: agentHeaders,
+    headers: agentHeaders(),
     body: { contactPhone: "13800000000", customerServiceWechat: "agent_a_service" }
   }),
   platformProducts: () => request<JsonRecord[]>("/api/agent/products/platform", {
-    headers: agentHeaders
+    headers: agentHeaders()
   }),
   adminPlatformProducts: () => request<JsonRecord[]>("/api/admin/products", {
     headers: adminHeaders("operator")
@@ -304,7 +343,7 @@ export const api = {
   }),
   batchSelectProducts: () => request<JsonRecord>("/api/agent/products/platform/batch", {
     method: "POST",
-    headers: agentHeaders,
+    headers: agentHeaders(),
     body: {
       items: [
         { platformProductId: "prod-1", salePriceCents: "15000" },
@@ -325,17 +364,17 @@ export const api = {
     }
   }),
   notifications: () => request<JsonRecord[]>("/api/agent/notifications", {
-    headers: agentHeaders
+    headers: agentHeaders()
   }),
   agentProducts: () => request<JsonRecord[]>("/api/agent/products", {
-    headers: agentHeaders
+    headers: agentHeaders()
   }),
   ownProducts: () => request<JsonRecord[]>("/api/agent/products/own", {
-    headers: agentHeaders
+    headers: agentHeaders()
   }),
   submitOwnProduct: () => request<JsonRecord>("/api/agent/products/own", {
     method: "POST",
-    headers: agentHeaders,
+    headers: agentHeaders(),
     body: {
       name: `代理自有虚拟商品 ${new Date().getMinutes()}`,
       salePriceCents: "19900",
@@ -353,17 +392,17 @@ export const api = {
   }),
   updateAgentProductPrice: (agentProductId: string, salePriceCents: string) => request<JsonRecord>(`/api/agent/products/${agentProductId}/price`, {
     method: "PATCH",
-    headers: agentHeaders,
+    headers: agentHeaders(),
     body: { salePriceCents }
   }),
   agentOrders: () => request<JsonRecord[]>("/api/agent/orders", {
-    headers: agentHeaders
+    headers: agentHeaders()
   }),
   agentSettlements: () => request<JsonRecord[]>("/api/agent/settlements", {
-    headers: agentHeaders
+    headers: agentHeaders()
   }),
   agentClawbacks: () => request<JsonRecord[]>("/api/agent/clawbacks", {
-    headers: agentHeaders
+    headers: agentHeaders()
   })
 };
 

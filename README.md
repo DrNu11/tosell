@@ -8,6 +8,7 @@
 
 开发、测试、产品讨论和 CCB agent 协作都以 `docs/` 下的文档为准：
 
+- [项目总览（速查 / 入口）](docs/00-project-overview.md)
 - [项目需求说明](docs/01-product-requirements.md)
 - [业务规则与账务规则](docs/02-business-rules.md)
 - [功能卡片与开发计划](docs/03-development-cards.md)

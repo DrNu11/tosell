@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { api, cents, text, type JsonRecord } from "./api.js";
+import { api, agentProfiles, getCurrentAgentProfile, setCurrentAgentProfile, cents, text, type JsonRecord } from "./api.js";
 import "./styles.css";
 
 type LoadState = {
@@ -26,6 +26,8 @@ type LoadState = {
   auditLogs: JsonRecord[];
   ledgerEntries: JsonRecord[];
   channels?: JsonRecord;
+  agentChannelContext?: JsonRecord;
+  agentInviteCodes: JsonRecord[];
   rightsCodes: JsonRecord[];
   notifications: JsonRecord[];
   reconciliation?: JsonRecord;
@@ -54,6 +56,7 @@ const initialState: LoadState = {
   clawbacks: [],
   auditLogs: [],
   ledgerEntries: [],
+  agentInviteCodes: [],
   rightsCodes: [],
   notifications: []
 };
@@ -94,12 +97,16 @@ function App() {
   const [message, setMessage] = useState("正在连接 API...");
   const [loading, setLoading] = useState(false);
   const [priceCents, setPriceCents] = useState("15000");
+  const [offerPriceCents, setOfferPriceCents] = useState("13000");
+  const [downstreamAgentId, setDownstreamAgentId] = useState("agent-2");
+  const [offerProductId, setOfferProductId] = useState("prod-1");
   const [refundCents, setRefundCents] = useState("3000");
   const [attemptNo, setAttemptNo] = useState(1);
   const [currentOrder, setCurrentOrder] = useState<JsonRecord | undefined>();
   const [currentAfterSale, setCurrentAfterSale] = useState<JsonRecord | undefined>();
   const [currentRefund, setCurrentRefund] = useState<JsonRecord | undefined>();
   const [currentAllocation, setCurrentAllocation] = useState<JsonRecord | undefined>();
+  const [agentProfile, setAgentProfile] = useState(() => getCurrentAgentProfile());
 
   const selectedPublicProduct = data.publicProducts[0];
   const selectedPlatformShopProduct = data.platformShopProducts[0];
@@ -109,10 +116,30 @@ function App() {
   const selectedOwnProduct = data.ownProducts.find((item) => text(item.reviewStatus) === "pending_review") ?? data.ownProducts[0];
   const selectedOrderNo = text(selectedOrder?.orderNo, "");
   const selectedOrderAmount = amountOf(selectedOrder);
+  const currentRelations = channelRows(data.channels, "relations").filter((relation) => (
+    text(relation.firstTierAgentId, "") === agentProfile.agentId || text(relation.secondTierAgentId, "") === agentProfile.agentId
+  ));
+  const currentOffers = channelRows(data.channels, "offers").filter((offer) => (
+    currentRelations.some((relation) => text(relation.id, "") === text(offer.channelRelationId, ""))
+  ));
+  const canInviteTier = agentProfile.tier === "一级" ? "tier_2" : agentProfile.tier === "二级" ? "tier_3" : null;
+
+  async function switchAgent(agentId: string) {
+    const profile = setCurrentAgentProfile(agentId);
+    setAgentProfile(profile);
+    setCurrentOrder(undefined);
+    setCurrentAfterSale(undefined);
+    setCurrentRefund(undefined);
+    setCurrentAllocation(undefined);
+    setDownstreamAgentId(profile.agentId === "agent-1" ? "agent-2" : profile.agentId === "agent-2" ? "agent-3" : "");
+    setOfferPriceCents(profile.agentId === "agent-1" ? "11000" : "13000");
+    await loadAll(`已切换到${profile.label}`);
+  }
 
   async function loadAll(status = "数据已刷新") {
     setLoading(true);
     try {
+      const profile = getCurrentAgentProfile();
       const [
         shop,
         platformShop,
@@ -131,6 +158,8 @@ function App() {
         adminSettlements,
         adminDeposits,
         channels,
+        agentChannelContext,
+        agentInviteCodes,
         serviceQrCodes,
         riskFreezes,
         paymentConfigs,
@@ -143,9 +172,9 @@ function App() {
         riskDashboard,
         paymentGuide
       ] = await Promise.all([
-        api.shop(),
+        api.agentShop(),
         api.shop("shop-platform"),
-        api.shopProducts(),
+        api.shopProducts(profile.shopId),
         api.adminPlatformShopProducts(),
         api.agentProducts(),
         api.adminPlatformProducts(),
@@ -160,6 +189,8 @@ function App() {
         api.adminSettlements(),
         api.adminDeposits(),
         api.adminChannels(),
+        api.agentChannelContext(),
+        api.agentInviteCodes(),
         api.serviceQrCodes(),
         api.riskFreezes(),
         api.paymentConfigStatus(),
@@ -190,6 +221,8 @@ function App() {
         adminSettlements,
         adminDeposits,
         channels,
+        agentChannelContext,
+        agentInviteCodes,
         serviceQrCodes,
         riskFreezes,
         paymentConfigs,
@@ -260,9 +293,16 @@ function App() {
         <header className="topbar">
           <div>
             <h1>虚拟商品小店运营台</h1>
-            <p>API：{api.baseUrl}；后台使用 mock header，代理和用户视图使用固定 demo 身份。</p>
+            <p>API：{api.baseUrl}；当前代理：{agentProfile.label} / {agentProfile.shopId}。</p>
           </div>
-          <button onClick={() => void loadAll()} disabled={loading}>刷新</button>
+          <div className="topbar-actions">
+            <select value={agentProfile.agentId} onChange={(event) => void switchAgent(event.target.value)}>
+              {agentProfiles.map((profile) => (
+                <option key={profile.agentId} value={profile.agentId}>{profile.label}</option>
+              ))}
+            </select>
+            <button onClick={() => void loadAll()} disabled={loading}>刷新</button>
+          </div>
         </header>
 
         <div className={loading ? "notice loading" : "notice"}>{message}</div>
@@ -309,6 +349,26 @@ function App() {
               <button onClick={() => void runAction("创建二级关系", api.createChannelRelation)}>绑定一级/二级</button>
               <button onClick={() => void runAction("配置转供价", api.upsertChannelOffer)}>保存转供价</button>
             </div>
+          </Panel>
+
+          <Panel title="当前代理供货视图" owner={agentProfile.tier} id="当前代理供货视图">
+            <KeyValue label="当前身份" value={`${agentProfile.label} / ${agentProfile.shopName}`} />
+            <KeyValue label="说明" value={agentProfile.tier === "一级" ? "一级可给二级设置供货价" : agentProfile.tier === "二级" ? "二级可看到一级给自己的价格，并给三级设置供货价" : "三级只看到二级给自己的价格，并面向消费者销售"} />
+            <KeyValue label="系统识别层级" value={text(data.agentChannelContext?.tier)} />
+            <Table rows={currentRelations} columns={["id", "firstTierAgentId", "secondTierAgentId", "status"]} />
+            <Table rows={currentOffers} columns={["id", "channelRelationId", "platformProductId", "resellSupplyPriceCents", "status"]} moneyColumns={["resellSupplyPriceCents"]} />
+            <div className="inline-form">
+              <label>直属渠道ID<input value={downstreamAgentId} onChange={(event) => setDownstreamAgentId(event.target.value)} /></label>
+              <label>商品ID<input value={offerProductId} onChange={(event) => setOfferProductId(event.target.value)} /></label>
+              <label>供货价(分)<input value={offerPriceCents} onChange={(event) => setOfferPriceCents(event.target.value)} /></label>
+              <button onClick={() => void runAction("给直属渠道设置供货价", () => api.upsertAgentChannelOffer(downstreamAgentId, offerProductId, offerPriceCents))}>保存供货价</button>
+            </div>
+            <div className="actions">
+              <button disabled={!canInviteTier} onClick={() => canInviteTier && void runAction("生成申请码", () => api.createAgentInviteCode(canInviteTier))}>
+                {canInviteTier === "tier_2" ? "生成二级申请码" : canInviteTier === "tier_3" ? "生成三级申请码" : "三级不能生成申请码"}
+              </button>
+            </div>
+            <Table rows={data.agentInviteCodes} columns={["code", "ownerAgentId", "allowedTargetTier", "maxUses", "usedCount", "status"]} />
           </Panel>
 
           <Panel title="店铺管理" owner="运营" id="店铺管理">
@@ -467,6 +527,7 @@ function App() {
           <h2>代理经营视图</h2>
           <div className="two-col">
             <Panel title="入驻与店铺" owner="代理" id="入驻与店铺">
+              <KeyValue label="当前代理身份" value={`${agentProfile.label} / ${agentProfile.tier}`} />
               <KeyValue label="店铺" value={text(data.shop?.name)} />
               <KeyValue label="营业状态" value={text(data.shop?.status)} />
               <button onClick={() => void runAction("入驻申请提交", api.submitAgentApplication)}>提交入驻资料</button>

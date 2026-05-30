@@ -42,10 +42,72 @@ class BackendServices {
   private readonly registry = new IdempotencyRegistry();
   private readonly paymentProvider = new MockPaymentProvider();
 
-  constructor(readonly store: MemoryStore) {}
+  constructor(readonly store: MemoryStore) { }
 
   health() {
     return { ok: true, service: "tosell-api" };
+  }
+
+  sendEmailVerification(input: { email: string }) {
+    const email = normalizeEmail(input.email);
+    const code = generateNumericCode(6);
+    this.store.emailVerificationCodes.set(email, {
+      email,
+      code,
+      purpose: "login",
+      expiresAt: new Date(Date.now() + 10 * 60_000),
+      createdAt: new Date()
+    });
+    this.audit("system", "auth.email_verification.send", "email", email, { email, expiresInMinutes: 10 });
+    return {
+      success: true,
+      message: "验证码已发送到邮箱。开发环境未配置 SMTP，直接返回 devCode 便于联调。",
+      devCode: code,
+      expiresInSeconds: 600
+    };
+  }
+
+  loginWithEmailVerification(input: { email: string; verificationCode: string }) {
+    const email = normalizeEmail(input.email);
+    const record = this.store.emailVerificationCodes.get(email);
+    if (!record || record.purpose !== "login" || record.expiresAt.getTime() < Date.now() || record.code !== input.verificationCode.trim()) {
+      throw new ApiError(400, "VERIFICATION_CODE_INVALID", "verification code is invalid or expired");
+    }
+    this.store.emailVerificationCodes.delete(email);
+    const testAccess = resolveTestShopAccess(email);
+    const userId = testAccess?.userId ?? `member-${email.replace(/[^a-z0-9]/gi, "-").toLowerCase()}`;
+    const existing = this.store.users.get(userId);
+    const user = existing ?? {
+      userId,
+      email,
+      displayName: email.split("@")[0],
+      role: "member",
+      testAccess,
+      createdAt: new Date(),
+      lastLoginAt: new Date()
+    };
+    user.testAccess = testAccess;
+    user.lastLoginAt = new Date();
+    this.store.users.set(userId, user);
+    this.audit("user", "auth.email_login", "user", userId, { email });
+    return { success: true, user };
+  }
+
+  getUserShopAccess(actor?: UserActor) {
+    const user = actor ? this.store.users.get(actor.userId) : undefined;
+    const testAccess = user?.testAccess;
+    if (testAccess) {
+      return {
+        role: testAccess.role,
+        defaultShopId: testAccess.defaultShopId,
+        shops: testAccess.visibleShopIds.map((shopId) => this.getShopAccessItem(shopId))
+      };
+    }
+    return {
+      role: "consumer",
+      defaultShopId: "shop-3",
+      shops: [this.getShopAccessItem("shop-3")]
+    };
   }
 
   getShop(shopId: string) {
@@ -70,23 +132,42 @@ class BackendServices {
     };
   }
 
-  listShopProducts(shopId: string) {
+  private getShopAccessItem(shopId: string) {
+    const shop = this.getShop(shopId);
+    const relation = this.describeShopRelation(shopId);
+    return {
+      id: shop.id,
+      name: shop.name,
+      relation
+    };
+  }
+
+  private describeShopRelation(shopId: string) {
+    if (shopId === "shop-platform") return "一级账号查看平台供货店";
+    if (shopId === "shop-1") return "二级账号查看一级供货店";
+    if (shopId === "shop-2") return "三级账号查看二级供货店";
+    if (shopId === "shop-3") return "游客可见三级销售店";
+    return "可访问店铺";
+  }
+
+  listShopProducts(shopId: string, actor?: UserActor) {
     const shop = this.getShop(shopId);
     if ((shop.ownerType ?? "agent") === "platform") {
       return [...this.store.platformShopProducts.values()]
         .filter((shopProduct) => shopProduct.shopId === shopId && shopProduct.status === "listed")
-        .map((shopProduct) => this.serializePublicShopProduct(shopProduct));
+        .map((shopProduct) => this.serializePublicShopProduct(shopProduct, actor));
     }
     return [...this.store.agentProducts.values()]
       .filter((agentProduct) => agentProduct.shopId === shopId && agentProduct.status === "listed")
-      .map((agentProduct) => this.serializePublicAgentProduct(agentProduct));
+      .map((agentProduct) => this.serializePublicAgentProduct(agentProduct, actor));
   }
 
-  getAgentProduct(agentProductId: string) {
+  getAgentProduct(agentProductId: string, actor?: UserActor) {
     const platformShopProduct = this.store.platformShopProducts.get(agentProductId);
-    if (platformShopProduct) return this.serializePublicShopProduct(platformShopProduct);
+    if (platformShopProduct) return this.serializePublicShopProduct(platformShopProduct, actor);
     return this.serializePublicAgentProduct(
-      requireEntity(this.store.agentProducts.get(agentProductId), "RESOURCE_NOT_FOUND", "product not found")
+      requireEntity(this.store.agentProducts.get(agentProductId), "RESOURCE_NOT_FOUND", "product not found"),
+      actor
     );
   }
 
@@ -162,6 +243,11 @@ class BackendServices {
   getUserOrder(actor: UserActor, orderNo: string) {
     const order = requireEntity(this.store.orders.get(orderNo), "RESOURCE_NOT_FOUND", "order not found");
     assertUserScope(actor, order);
+    return this.serializePublicOrder(order);
+  }
+
+  getPublicOrder(orderNo: string) {
+    const order = requireEntity(this.store.orders.get(orderNo), "RESOURCE_NOT_FOUND", "order not found");
     return this.serializePublicOrder(order);
   }
 
@@ -366,7 +452,10 @@ class BackendServices {
     return [...this.store.orders.values()].filter((order) => {
       if (order.agentId === actor.agentId && order.shopId === actor.shopId) return true;
       const channel = getChannelSnapshot(order.snapshot);
-      return channel?.firstTierAgentId === actor.agentId && channel.firstTierShopId === actor.shopId;
+      return (
+        (channel?.firstTierAgentId === actor.agentId && channel.firstTierShopId === actor.shopId)
+        || (channel?.secondTierAgentId === actor.agentId && channel.secondTierShopId === actor.shopId)
+      );
     });
   }
 
@@ -796,6 +885,16 @@ class BackendServices {
   paymentCallback(input: { channel: string; channelTradeNo: string; orderNo: string; amountCents: bigint }) {
     const order = requireEntity(this.store.orders.get(input.orderNo), "RESOURCE_NOT_FOUND", "order not found");
     try {
+      if (input.channel === "mock") {
+        const session = [...this.store.mockPaymentSessions.values()].find(
+          (item) => item.orderNo === input.orderNo && item.channelTradeNo === input.channelTradeNo
+        );
+        if (session) {
+          if (session.status !== "paid") throw new Error("payment not confirmed");
+          if (session.amountCents !== input.amountCents) throw new Error("payment amount mismatch");
+          if (session.expiresAt.getTime() < Date.now()) throw new Error("payment session expired");
+        }
+      }
       const result = processPaymentCallback({
         provider: this.paymentProvider,
         registry: this.registry,
@@ -815,6 +914,9 @@ class BackendServices {
             const channel = getChannelSnapshot(order.snapshot);
             if (channel) {
               this.store.pendingIncomeByAgent.set(channel.firstTierAgentId, (this.store.pendingIncomeByAgent.get(channel.firstTierAgentId) ?? 0n) + channel.firstTierIncomeCents);
+              if (channel.thirdTierAgentId && channel.secondTierIncomeCents) {
+                this.store.pendingIncomeByAgent.set(channel.secondTierAgentId, (this.store.pendingIncomeByAgent.get(channel.secondTierAgentId) ?? 0n) + channel.secondTierIncomeCents);
+              }
             }
           }
           this.ledger("PAYMENT_SUCCEEDED", { orderNo: order.orderNo, agentId: order.agentId }, order.snapshot.amountSnapshot.paidAmountCents, { channel: input.channel });
@@ -826,6 +928,38 @@ class BackendServices {
     } catch (error) {
       throw new ApiError(400, "PAYMENT_CALLBACK_REJECTED", getErrorMessage(error));
     }
+  }
+
+  createMockPaymentSession(actor: UserActor, input: { orderNo: string; amountCents: bigint }) {
+    const order = requireEntity(this.store.orders.get(input.orderNo), "RESOURCE_NOT_FOUND", "order not found");
+    assertUserScope(actor, order);
+    if (order.paymentStatus !== "unpaid") throw new ApiError(400, "ORDER_ALREADY_PAID", "order already paid");
+    if (order.snapshot.amountSnapshot.paidAmountCents !== input.amountCents) {
+      throw new ApiError(400, "PAYMENT_AMOUNT_MISMATCH", "payment amount mismatch");
+    }
+    const session = {
+      sessionId: nextId(this.store, "pay-session"),
+      channelTradeNo: `mock-pay-${order.orderNo}-${Date.now()}`,
+      orderNo: order.orderNo,
+      amountCents: input.amountCents,
+      status: "waiting" as const,
+      expiresAt: new Date(Date.now() + 180_000),
+      createdAt: new Date()
+    };
+    this.store.mockPaymentSessions.set(session.sessionId, session);
+    return session;
+  }
+
+  markMockPaymentSessionPaid(actor: UserActor, input: { sessionId: string }) {
+    const session = requireEntity(this.store.mockPaymentSessions.get(input.sessionId), "RESOURCE_NOT_FOUND", "payment session not found");
+    const order = requireEntity(this.store.orders.get(session.orderNo), "RESOURCE_NOT_FOUND", "order not found");
+    assertUserScope(actor, order);
+    if (session.expiresAt.getTime() < Date.now()) {
+      session.status = "expired";
+      throw new ApiError(400, "PAYMENT_SESSION_EXPIRED", "payment session expired");
+    }
+    session.status = "paid";
+    return session;
   }
 
   refundCallback(input: { channel: string; channelRefundNo: string; refundNo: string }) {
@@ -885,10 +1019,30 @@ class BackendServices {
             agentIncomeCents: channel.firstTierIncomeCents
           }];
         }
+        if (channel?.thirdTierAgentId && channel.secondTierAgentId === input.agentId) {
+          return [{
+            orderId: order.orderNo,
+            settlementRole: "second_tier",
+            agentId: channel.secondTierAgentId,
+            shopId: channel.secondTierShopId,
+            paymentStatus: order.paymentStatus,
+            fulfillmentStatus: order.fulfillmentStatus,
+            settlementStatus: order.settlementStatus,
+            refundStatus: order.refundStatus,
+            riskStatus: order.riskStatus,
+            complaintStatus: order.complaintStatus,
+            fulfilledAt: order.fulfilledAt,
+            now,
+            paidAmountCents: order.snapshot.amountSnapshot.paidAmountCents,
+            supplyAmountCents: channel.firstResellSupplyPriceCents ?? channel.platformSupplyPriceCents,
+            serviceFeeCents: 0n,
+            agentIncomeCents: channel.secondTierIncomeCents
+          }];
+        }
         if (order.agentId !== input.agentId) return [];
         return [{
           orderId: order.orderNo,
-          settlementRole: channel ? "second_tier" : "single_agent",
+          settlementRole: channel?.thirdTierAgentId ? "third_tier" : channel ? "second_tier" : "single_agent",
           agentId: order.agentId,
           shopId: order.shopId,
           paymentStatus: order.paymentStatus,
@@ -924,7 +1078,10 @@ class BackendServices {
     for (const item of items) {
       this.store.settlementItemKeys.add(`${item.orderId}:${item.settlementRole}:${item.agentId}`);
       const order = this.store.orders.get(item.orderId);
-      if (order && (!getChannelSnapshot(order.snapshot) || item.settlementRole === "second_tier")) order.settlementStatus = "settling";
+      const channel = order ? getChannelSnapshot(order.snapshot) : undefined;
+      if (order && (!channel || item.settlementRole === "third_tier" || (item.settlementRole === "second_tier" && !channel.thirdTierAgentId))) {
+        order.settlementStatus = "settling";
+      }
     }
     const pending = this.store.pendingIncomeByAgent.get(input.agentId) ?? 0n;
     this.store.pendingIncomeByAgent.set(input.agentId, pending > sheet.totalAgentIncomeCents ? pending - sheet.totalAgentIncomeCents : 0n);
@@ -1108,6 +1265,146 @@ class BackendServices {
     return notification;
   }
 
+  agentChannelContext(actor: AgentActor) {
+    this.getAgentShop(actor);
+    const upstream = this.store.channelRelations.find((relation) => relation.secondTierAgentId === actor.agentId && relation.status === "active");
+    const downstreamRelations = this.store.channelRelations.filter((relation) => relation.firstTierAgentId === actor.agentId && relation.status === "active");
+    const relationIds = new Set([
+      ...(upstream ? [upstream.id] : []),
+      ...downstreamRelations.map((relation) => relation.id)
+    ]);
+    return {
+      currentAgentId: actor.agentId,
+      currentShopId: actor.shopId,
+      tier: this.resolveAgentTier(actor.agentId),
+      upstreamRelation: upstream ?? null,
+      downstreamRelations,
+      offers: this.store.channelProductOffers.filter((offer) => relationIds.has(offer.channelRelationId)),
+      inviteCodes: this.store.inviteCodes.filter((code) => code.ownerAgentId === actor.agentId)
+    };
+  }
+
+  listAgentInviteCodes(actor: AgentActor) {
+    this.getAgentShop(actor);
+    return this.store.inviteCodes.filter((code) => code.ownerAgentId === actor.agentId);
+  }
+
+  createAgentInviteCode(actor: AgentActor, input: { targetTier: "tier_2" | "tier_3"; maxUses?: number }) {
+    this.getAgentShop(actor);
+    const tier = this.resolveAgentTier(actor.agentId);
+    if (tier === "tier_1" && input.targetTier !== "tier_2") {
+      throw new ApiError(400, "INVITE_CODE_RULE_FAILED", "first tier can only invite second tier");
+    }
+    if (tier === "tier_2" && input.targetTier !== "tier_3") {
+      throw new ApiError(400, "INVITE_CODE_RULE_FAILED", "second tier can only invite third tier");
+    }
+    if (tier === "tier_3") {
+      throw new ApiError(400, "INVITE_CODE_RULE_FAILED", "third tier cannot create downstream invite codes");
+    }
+    const code: InviteCode = {
+      code: `${input.targetTier.replace("_", "").toUpperCase()}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
+      ownerAgentId: actor.agentId,
+      ownerShopId: actor.shopId,
+      allowedTargetTier: input.targetTier,
+      maxUses: input.maxUses ?? 10,
+      usedCount: 0,
+      status: "active",
+      expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60_000),
+      createdAt: new Date()
+    };
+    this.store.inviteCodes.push(code);
+    this.audit("agent", "channel.invite_code.create", "agent", actor.agentId, code);
+    return code;
+  }
+
+  applyAgentInviteCode(actor: AgentActor, input: { code: string }) {
+    this.getAgentShop(actor);
+    const inviteCode = requireEntity(
+      this.store.inviteCodes.find((item) => item.code === input.code.trim().toUpperCase()),
+      "RESOURCE_NOT_FOUND",
+      "invite code not found"
+    );
+    if (inviteCode.status !== "active" || inviteCode.expiresAt.getTime() < Date.now()) {
+      throw new ApiError(400, "INVITE_CODE_RULE_FAILED", "invite code is inactive or expired");
+    }
+    if (inviteCode.usedCount >= inviteCode.maxUses) {
+      throw new ApiError(400, "INVITE_CODE_RULE_FAILED", "invite code usage limit reached");
+    }
+    if (inviteCode.ownerAgentId === actor.agentId) {
+      throw new ApiError(400, "INVITE_CODE_RULE_FAILED", "cannot use own invite code");
+    }
+    const ownerTier = this.resolveAgentTier(inviteCode.ownerAgentId);
+    if (inviteCode.allowedTargetTier === "tier_2" && ownerTier !== "tier_1") {
+      throw new ApiError(400, "INVITE_CODE_RULE_FAILED", "tier 2 invite code must be owned by first tier");
+    }
+    if (inviteCode.allowedTargetTier === "tier_3" && ownerTier !== "tier_2") {
+      throw new ApiError(400, "INVITE_CODE_RULE_FAILED", "tier 3 invite code must be owned by second tier");
+    }
+    const existingUpstream = this.findActiveChannelRelationForDownstream(actor.agentId);
+    if (existingUpstream) {
+      throw new ApiError(400, "INVITE_CODE_RULE_FAILED", "agent already has an upstream channel relation");
+    }
+    const relation = {
+      id: nextId(this.store, "channel-rel"),
+      firstTierAgentId: inviteCode.ownerAgentId,
+      secondTierAgentId: actor.agentId,
+      status: "active",
+      reason: `invite:${inviteCode.code}`,
+      reviewedAt: new Date(),
+      activeUniqueKey: `second-tier:${actor.agentId}`
+    };
+    inviteCode.usedCount += 1;
+    this.store.channelRelations.push(relation);
+    this.audit("agent", "channel.invite_code.apply", "channel_relation", relation.id, {
+      code: inviteCode.code,
+      ownerAgentId: inviteCode.ownerAgentId,
+      applicantAgentId: actor.agentId,
+      allowedTargetTier: inviteCode.allowedTargetTier
+    });
+    return { inviteCode, relation };
+  }
+
+  upsertAgentChannelOffer(actor: AgentActor, input: {
+    downstreamAgentId: string;
+    platformProductId: string;
+    resellSupplyPriceCents: bigint;
+    status?: string;
+  }) {
+    this.getAgentShop(actor);
+    const relation = requireEntity(
+      this.store.channelRelations.find((item) => item.firstTierAgentId === actor.agentId && item.secondTierAgentId === input.downstreamAgentId && item.status === "active"),
+      "RESOURCE_NOT_FOUND",
+      "active downstream channel relation not found"
+    );
+    const product = requireEntity(this.store.platformProducts.get(input.platformProductId), "RESOURCE_NOT_FOUND", "platform product not found");
+    const upstreamRelation = this.findActiveChannelRelationForDownstream(actor.agentId);
+    const upstreamOffer = upstreamRelation
+      ? this.store.channelProductOffers.find((item) => item.channelRelationId === upstreamRelation.id && item.platformProductId === product.id && item.status === "listed")
+      : undefined;
+    const minimumSupplyPriceCents = upstreamOffer?.resellSupplyPriceCents ?? product.supplyPriceCents;
+    if (input.resellSupplyPriceCents < minimumSupplyPriceCents) {
+      throw new ApiError(400, "PRICE_RULE_FAILED", "downstream supply price cannot be below own purchase price");
+    }
+    const existing = this.store.channelProductOffers.find((item) => item.channelRelationId === relation.id && item.platformProductId === product.id);
+    const offer = existing ?? {
+      id: nextId(this.store, "channel-offer"),
+      channelRelationId: relation.id,
+      platformProductId: product.id,
+      resellSupplyPriceCents: input.resellSupplyPriceCents,
+      status: input.status ?? "listed"
+    };
+    offer.resellSupplyPriceCents = input.resellSupplyPriceCents;
+    offer.status = input.status ?? offer.status;
+    if (!existing) this.store.channelProductOffers.push(offer);
+    this.audit("agent", "channel.offer.upsert", "channel_product_offer", offer.id, {
+      actorAgentId: actor.agentId,
+      downstreamAgentId: input.downstreamAgentId,
+      platformProductId: input.platformProductId,
+      resellSupplyPriceCents: input.resellSupplyPriceCents
+    });
+    return offer;
+  }
+
   paymentOnboardingGuide() {
     return {
       status: "not_configured",
@@ -1219,16 +1516,21 @@ class BackendServices {
     if (agentProduct.shopId !== shop.id) throw new ApiError(400, "RESOURCE_SCOPE_MISMATCH", "agent product does not belong to shop");
     const platformProduct = agentProduct.platformProductId ? this.store.platformProducts.get(agentProduct.platformProductId) : undefined;
     const ownProduct = agentProduct.ownProductReviewId ? this.store.ownProducts.get(agentProduct.ownProductReviewId) : undefined;
-    const relation = this.findActiveChannelRelationForSecondTier(agent.id);
-    if (relation && agentProduct.productType === "platform" && platformProduct) {
-      return this.buildTwoTierSnapshot(input, shop, agent, agentProduct, platformProduct, relation);
+    const upstreamRelation = this.findActiveChannelRelationForDownstream(agent.id);
+    const rootRelation = upstreamRelation ? this.findActiveChannelRelationForDownstream(upstreamRelation.firstTierAgentId) : undefined;
+    if (rootRelation && upstreamRelation && agentProduct.productType === "platform" && platformProduct) {
+      return this.buildThreeTierSnapshot(input, shop, agent, agentProduct, platformProduct, rootRelation, upstreamRelation);
     }
+    if (upstreamRelation && agentProduct.productType === "platform" && platformProduct) {
+      return this.buildTwoTierSnapshot(input, shop, agent, agentProduct, platformProduct, upstreamRelation);
+    }
+    const salePriceCents = priceForUser(agentProduct.salePriceCents, getMinimumPrice(agentProduct, platformProduct, ownProduct), input.userId);
     return buildOrderSnapshot({
       orderNo: input.orderNo,
       userId: input.userId,
       agent,
       shop,
-      agentProduct,
+      agentProduct: { ...agentProduct, salePriceCents },
       platformProduct,
       ownProduct,
       quantity: input.quantity,
@@ -1264,10 +1566,12 @@ class BackendServices {
       throw new ApiError(400, "PRICE_RULE_FAILED", "resell supply price cannot be below platform supply price");
     }
     const quantity = input.quantity ?? 1;
+    const minimumSalePriceCents = maxBigint(platformProduct.minSalePriceCents, offer.resellSupplyPriceCents);
+    const salePriceCents = priceForUser(agentProduct.salePriceCents, minimumSalePriceCents, input.userId);
     const quote = quotePlatformProduct({
-      salePriceCents: agentProduct.salePriceCents,
+      salePriceCents,
       supplyPriceCents: offer.resellSupplyPriceCents,
-      minSalePriceCents: platformProduct.minSalePriceCents,
+      minSalePriceCents: minimumSalePriceCents,
       quantity
     });
     const platformSupplyPriceCents = platformProduct.supplyPriceCents * BigInt(quantity);
@@ -1308,8 +1612,9 @@ class BackendServices {
         entrySource: input.entrySource
       },
       pricingSnapshot: {
-        salePriceCents: agentProduct.salePriceCents,
-        minSalePriceCents: platformProduct.minSalePriceCents,
+        salePriceCents,
+        publicSalePriceCents: agentProduct.salePriceCents,
+        minSalePriceCents: minimumSalePriceCents,
         suggestedSalePriceCents: platformProduct.suggestedSalePriceCents
       },
       channelSnapshot: {
@@ -1323,6 +1628,116 @@ class BackendServices {
         finalSalePriceCents: quote.paidAmountCents,
         firstTierIncomeCents,
         secondTierIncomeCents: quote.agentExpectedIncomeCents
+      },
+      fulfillmentRuleSnapshot: platformProduct.fulfillmentRule,
+      afterSaleRuleSnapshot: platformProduct.afterSaleRule
+    } as DemoOrderSnapshot;
+  }
+
+  private buildThreeTierSnapshot(
+    input: { orderNo: string; userId: string; shopId: string; agentProductId: string; quantity?: number; entrySource?: string },
+    shop: DemoShop,
+    thirdTier: DemoAgent,
+    agentProduct: DemoAgentProduct,
+    platformProduct: DemoPlatformProduct,
+    rootRelation: ChannelRelation,
+    downstreamRelation: ChannelRelation
+  ): DemoOrderSnapshot {
+    const firstTier = requireEntity(this.store.agents.get(rootRelation.firstTierAgentId), "RESOURCE_NOT_FOUND", "first tier agent not found");
+    const secondTier = requireEntity(this.store.agents.get(rootRelation.secondTierAgentId), "RESOURCE_NOT_FOUND", "second tier agent not found");
+    const firstTierShop = requireEntity([...this.store.shops.values()].find((candidate) => candidate.agentId === firstTier.id), "RESOURCE_NOT_FOUND", "first tier shop not found");
+    const secondTierShop = requireEntity([...this.store.shops.values()].find((candidate) => candidate.agentId === secondTier.id), "RESOURCE_NOT_FOUND", "second tier shop not found");
+    const firstTierAccount = requireEntity(this.store.depositAccounts.get(firstTier.id), "RESOURCE_NOT_FOUND", "first tier deposit account not found");
+    const secondTierAccount = requireEntity(this.store.depositAccounts.get(secondTier.id), "RESOURCE_NOT_FOUND", "second tier deposit account not found");
+    if (firstTier.status !== "active" || secondTier.status !== "active" || thirdTier.status !== "active") throw new ApiError(400, "AGENT_NOT_ACTIVE", "channel agents must be active");
+    if (firstTierShop.status !== "open" || secondTierShop.status !== "open" || shop.status !== "open") throw new ApiError(400, "SHOP_NOT_OPEN", "channel shops must be open");
+    if (agentProduct.status !== "listed") throw new ApiError(400, "PRODUCT_NOT_LISTED", "agent product is not listed");
+    if (platformProduct.status !== "active") throw new ApiError(400, "PRODUCT_NOT_ACTIVE", "platform product is not active");
+    if (shouldRestrictForDeposit(firstTierAccount) || shouldRestrictForDeposit(secondTierAccount)) throw new ApiError(400, "DEPOSIT_INSUFFICIENT", "upstream deposit is insufficient");
+    const firstOffer = requireEntity(
+      this.store.channelProductOffers.find((item) => item.channelRelationId === rootRelation.id && item.platformProductId === platformProduct.id && item.status === "listed"),
+      "RESOURCE_NOT_FOUND",
+      "first tier product offer not found"
+    );
+    const secondOffer = requireEntity(
+      this.store.channelProductOffers.find((item) => item.channelRelationId === downstreamRelation.id && item.platformProductId === platformProduct.id && item.status === "listed"),
+      "RESOURCE_NOT_FOUND",
+      "second tier product offer not found"
+    );
+    if (firstOffer.resellSupplyPriceCents < platformProduct.supplyPriceCents) throw new ApiError(400, "PRICE_RULE_FAILED", "first tier supply price cannot be below platform supply price");
+    if (secondOffer.resellSupplyPriceCents < firstOffer.resellSupplyPriceCents) throw new ApiError(400, "PRICE_RULE_FAILED", "second tier supply price cannot be below first tier supply price");
+    const quantity = input.quantity ?? 1;
+    const salePriceCents = priceForUser(agentProduct.salePriceCents, secondOffer.resellSupplyPriceCents, input.userId);
+    const quote = quotePlatformProduct({
+      salePriceCents,
+      supplyPriceCents: secondOffer.resellSupplyPriceCents,
+      minSalePriceCents: secondOffer.resellSupplyPriceCents,
+      quantity
+    });
+    const platformSupplyPriceCents = platformProduct.supplyPriceCents * BigInt(quantity);
+    const firstResellSupplyPriceCents = firstOffer.resellSupplyPriceCents * BigInt(quantity);
+    const secondResellSupplyPriceCents = secondOffer.resellSupplyPriceCents * BigInt(quantity);
+    const firstTierIncomeCents = firstResellSupplyPriceCents - platformSupplyPriceCents;
+    const secondTierIncomeCents = secondResellSupplyPriceCents - firstResellSupplyPriceCents;
+
+    return {
+      orderNo: input.orderNo,
+      userId: input.userId,
+      agentId: thirdTier.id,
+      shopId: shop.id,
+      agentProductId: agentProduct.id,
+      salesChannelType: "three_tier",
+      productType: "platform",
+      productNameSnapshot: platformProduct.name,
+      quantity,
+      quote,
+      amountSnapshot: {
+        serviceFeeBps: quote.serviceFeeBps,
+        paidAmountCents: quote.paidAmountCents,
+        supplyAmountCents: quote.supplyAmountCents,
+        serviceFeeCents: quote.serviceFeeCents,
+        agentExpectedIncomeCents: quote.agentExpectedIncomeCents,
+        platformSupplyPriceCents,
+        firstResellSupplyPriceCents,
+        secondResellSupplyPriceCents,
+        finalSalePriceCents: quote.paidAmountCents,
+        firstTierIncomeCents,
+        secondTierIncomeCents,
+        thirdTierIncomeCents: quote.agentExpectedIncomeCents
+      },
+      productSnapshot: { id: platformProduct.id, type: "platform", name: platformProduct.name },
+      shopSnapshot: {
+        id: shop.id,
+        name: shop.name,
+        customerServiceWechat: shop.customerServiceWechat,
+        customerServiceQrUrl: shop.customerServiceQrUrl,
+        agentStatus: thirdTier.status,
+        shopStatus: shop.status,
+        entrySource: input.entrySource
+      },
+      pricingSnapshot: {
+        salePriceCents,
+        publicSalePriceCents: agentProduct.salePriceCents,
+        minSalePriceCents: secondOffer.resellSupplyPriceCents,
+        suggestedSalePriceCents: platformProduct.suggestedSalePriceCents
+      },
+      channelSnapshot: {
+        relationId: rootRelation.id,
+        downstreamRelationId: downstreamRelation.id,
+        firstTierAgentId: firstTier.id,
+        firstTierShopId: firstTierShop.id,
+        secondTierAgentId: secondTier.id,
+        secondTierShopId: secondTierShop.id,
+        thirdTierAgentId: thirdTier.id,
+        thirdTierShopId: shop.id,
+        platformSupplyPriceCents,
+        firstResellSupplyPriceCents,
+        secondResellSupplyPriceCents,
+        resellSupplyPriceCents: firstResellSupplyPriceCents,
+        finalSalePriceCents: quote.paidAmountCents,
+        firstTierIncomeCents,
+        secondTierIncomeCents,
+        thirdTierIncomeCents: quote.agentExpectedIncomeCents
       },
       fulfillmentRuleSnapshot: platformProduct.fulfillmentRule,
       afterSaleRuleSnapshot: platformProduct.afterSaleRule
@@ -1344,7 +1759,8 @@ class BackendServices {
       throw new ApiError(400, "PRICE_RULE_FAILED", "sale price is below minimum sale price");
     }
     const quantity = input.quantity ?? 1;
-    const paidAmountCents = shopProduct.salePriceCents * BigInt(quantity);
+    const salePriceCents = priceForUser(shopProduct.salePriceCents, product.minSalePriceCents, input.userId);
+    const paidAmountCents = salePriceCents * BigInt(quantity);
     const fulfillmentCostCents = shopProduct.fulfillmentCostCents * BigInt(quantity);
     const serviceFeeBps = 50n;
     const paymentChannelFeeCents = calculateServiceFeeCents(paidAmountCents, serviceFeeBps);
@@ -1391,7 +1807,8 @@ class BackendServices {
         entrySource: input.entrySource
       },
       pricingSnapshot: {
-        salePriceCents: shopProduct.salePriceCents,
+        salePriceCents,
+        publicSalePriceCents: shopProduct.salePriceCents,
         minSalePriceCents: product.minSalePriceCents,
         suggestedSalePriceCents: product.suggestedSalePriceCents
       },
@@ -1414,7 +1831,7 @@ class BackendServices {
     return { ...agentProduct, product };
   }
 
-  private serializePublicAgentProduct(agentProduct: DemoAgentProduct) {
+  private serializePublicAgentProduct(agentProduct: DemoAgentProduct, actor?: UserActor) {
     const product = agentProduct.platformProductId
       ? this.store.platformProducts.get(agentProduct.platformProductId)
       : this.store.ownProducts.get(required(agentProduct.ownProductReviewId, "ownProductReviewId"));
@@ -1422,7 +1839,9 @@ class BackendServices {
       id: agentProduct.id,
       shopId: agentProduct.shopId,
       productType: agentProduct.productType,
-      salePriceCents: agentProduct.salePriceCents,
+      salePriceCents: priceForUser(agentProduct.salePriceCents, getMinimumPrice(agentProduct, product as DemoPlatformProduct | undefined, product as DemoOwnProduct | undefined), actor?.userId),
+      publicSalePriceCents: agentProduct.salePriceCents,
+      memberPriceCents: priceForUser(agentProduct.salePriceCents, getMinimumPrice(agentProduct, product as DemoPlatformProduct | undefined, product as DemoOwnProduct | undefined), "member-preview"),
       status: agentProduct.status,
       groupName: agentProduct.groupName,
       product: product ? {
@@ -1436,13 +1855,15 @@ class BackendServices {
     };
   }
 
-  private serializePublicShopProduct(shopProduct: DemoPlatformShopProduct) {
+  private serializePublicShopProduct(shopProduct: DemoPlatformShopProduct, actor?: UserActor) {
     const product = this.store.platformProducts.get(shopProduct.platformProductId);
     return {
       id: shopProduct.id,
       shopId: shopProduct.shopId,
       productType: "platform_self_operated",
-      salePriceCents: shopProduct.salePriceCents,
+      salePriceCents: priceForUser(shopProduct.salePriceCents, product?.minSalePriceCents, actor?.userId),
+      publicSalePriceCents: shopProduct.salePriceCents,
+      memberPriceCents: priceForUser(shopProduct.salePriceCents, product?.minSalePriceCents, "member-preview"),
       status: shopProduct.status,
       groupName: shopProduct.groupName,
       product: product ? {
@@ -1582,8 +2003,15 @@ class BackendServices {
     }
   }
 
-  private findActiveChannelRelationForSecondTier(agentId: string) {
+  private findActiveChannelRelationForDownstream(agentId: string) {
     return this.store.channelRelations.find((relation) => relation.secondTierAgentId === agentId && relation.status === "active");
+  }
+
+  private resolveAgentTier(agentId: string): "tier_1" | "tier_2" | "tier_3" {
+    const upstream = this.findActiveChannelRelationForDownstream(agentId);
+    if (!upstream) return "tier_1";
+    const parentUpstream = this.findActiveChannelRelationForDownstream(upstream.firstTierAgentId);
+    return parentUpstream ? "tier_3" : "tier_2";
   }
 
   private addDepositTransaction(agentId: string, input: Omit<DepositTransaction, "transactionNo" | "agentId">) {
@@ -1646,6 +2074,26 @@ function getChannelSnapshot(snapshot: DemoOrderSnapshot): TwoTierChannelSnapshot
   return (snapshot as { channelSnapshot?: TwoTierChannelSnapshot }).channelSnapshot;
 }
 
+function isMemberUser(userId?: string): boolean {
+  return typeof userId === "string" && userId.startsWith("member-");
+}
+
+function priceForUser(publicPriceCents: bigint, minPriceCents?: bigint, userId?: string): bigint {
+  if (!isMemberUser(userId)) return publicPriceCents;
+  const discounted = (publicPriceCents * 95n + 50n) / 100n;
+  const floor = minPriceCents ?? 0n;
+  return discounted < floor ? floor : discounted;
+}
+
+function getMinimumPrice(agentProduct: DemoAgentProduct, platformProduct?: DemoPlatformProduct, ownProduct?: DemoOwnProduct): bigint | undefined {
+  if (agentProduct.productType === "platform") return platformProduct?.minSalePriceCents;
+  return ownProduct?.minSalePriceCents;
+}
+
+function maxBigint(left: bigint, right: bigint): bigint {
+  return left > right ? left : right;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -1679,6 +2127,10 @@ function createMemoryStore(): MemoryStore {
     channelAuthorizations: [],
     channelRelations: [],
     channelProductOffers: [],
+    inviteCodes: [],
+    emailVerificationCodes: new Map(),
+    users: new Map(),
+    mockPaymentSessions: new Map(),
     paymentChannelConfigs: [
       { channel: "mock", enabled: true, feeBps: 50, fixedFeeCents: 0n, statusNote: "dev_only", updatedAt: new Date() },
       { channel: "wechat_miniprogram", enabled: false, feeBps: 0, fixedFeeCents: 0n, statusNote: "merchant_account_required", updatedAt: new Date() },
@@ -1691,8 +2143,12 @@ function createMemoryStore(): MemoryStore {
     paidIncomeByAgent: new Map()
   };
 
+  const GREEN_BANNER = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 480 160'><defs><linearGradient id='g' x1='0' x2='1' y1='0' y2='1'><stop offset='0' stop-color='%2334a085'/><stop offset='1' stop-color='%23146354'/></linearGradient></defs><rect width='480' height='160' fill='url(%23g)'/><circle cx='420' cy='30' r='70' fill='rgba(255,255,255,0.08)'/><circle cx='60' cy='140' r='44' fill='rgba(255,255,255,0.06)'/><text x='28' y='80' font-family='-apple-system,sans-serif' font-size='34' font-weight='700' fill='white'>ToSell</text><text x='28' y='112' font-family='-apple-system,sans-serif' font-size='14' fill='rgba(255,255,255,0.85)'>精选虚拟权益 · 即买即用</text></svg>";
+  const GREEN_QR = "https://example.test/qr-platform-service.png";
+
   store.agents.set("agent-1", { id: "agent-1", userId: "agent-user-1", name: "测试代理 A", status: "active", riskStatus: "normal", depositStatus: "paid", contactPhone: "13800000000" });
   store.agents.set("agent-2", { id: "agent-2", userId: "agent-user-2", name: "测试代理 B", status: "active", riskStatus: "normal", depositStatus: "paid", contactPhone: "13900000000" });
+  store.agents.set("agent-3", { id: "agent-3", userId: "agent-user-3", name: "测试代理 C", status: "active", riskStatus: "normal", depositStatus: "paid", contactPhone: "13700000000" });
   store.agents.set("agent-new", { id: "agent-new", userId: "agent-user-new", name: "新代理", status: "draft", riskStatus: "normal", depositStatus: "pending_payment" });
   store.shops.set("shop-1", {
     id: "shop-1",
@@ -1701,13 +2157,14 @@ function createMemoryStore(): MemoryStore {
     status: "open",
     riskStatus: "normal",
     customerServiceWechat: "agent_a_service",
-    customerServiceQrUrl: "https://example.test/qr-agent-a.png",
-    themeColor: "#1677ff",
-    bannerUrl: "https://example.test/banner-a.png",
+    customerServiceQrUrl: GREEN_QR,
+    themeColor: "#2e8f6c",
+    bannerUrl: GREEN_BANNER,
     shareTitle: "测试代理 A 小店",
     productGroups: [{ name: "推荐权益", agentProductIds: ["ap-1"] }]
   });
-  store.shops.set("shop-2", { id: "shop-2", agentId: "agent-2", ownerType: "agent", name: "测试代理 B 小店", status: "open", riskStatus: "normal", customerServiceWechat: "agent_b_service", customerServiceQrUrl: "https://example.test/qr-agent-b.png" });
+  store.shops.set("shop-2", { id: "shop-2", agentId: "agent-2", ownerType: "agent", name: "测试代理 B 小店", status: "open", riskStatus: "normal", customerServiceWechat: "agent_b_service", customerServiceQrUrl: GREEN_QR });
+  store.shops.set("shop-3", { id: "shop-3", agentId: "agent-3", ownerType: "agent", name: "测试代理 C 三级小店", status: "open", riskStatus: "normal", announcement: "三级销售演示店：只展示二级给本店的进货价，不泄露上游成本。", customerServiceWechat: "agent_c_service", customerServiceQrUrl: GREEN_QR, themeColor: "#4f6df5", bannerUrl: GREEN_BANNER, shareTitle: "三级渠道演示店" });
   store.shops.set("shop-new", { id: "shop-new", agentId: "agent-new", name: "新代理小店", status: "not_opened", riskStatus: "normal" });
   store.shops.set("shop-platform", {
     id: "shop-platform",
@@ -1717,9 +2174,9 @@ function createMemoryStore(): MemoryStore {
     riskStatus: "normal",
     announcement: "平台自营虚拟权益，购买后按商品规则发放",
     customerServiceWechat: "tosell_service",
-    customerServiceQrUrl: "https://example.test/qr-platform-service.png",
-    themeColor: "#0f5f6f",
-    bannerUrl: "https://example.test/banner-platform.png",
+    customerServiceQrUrl: GREEN_QR,
+    themeColor: "#146354",
+    bannerUrl: GREEN_BANNER,
     shareTitle: "ToSell 官方权益精选",
     productGroups: [{ name: "官方精选", agentProductIds: ["psp-1", "psp-code"] }]
   });
@@ -1730,6 +2187,7 @@ function createMemoryStore(): MemoryStore {
   store.agentProducts.set("ap-1", { id: "ap-1", agentId: "agent-1", shopId: "shop-1", productType: "platform", platformProductId: "prod-1", ownProductReviewId: null, salePriceCents: 15_000n, status: "listed" });
   store.agentProducts.set("ap-code", { id: "ap-code", agentId: "agent-1", shopId: "shop-1", productType: "platform", platformProductId: "prod-code", ownProductReviewId: null, salePriceCents: 4_900n, status: "listed", groupName: "自动履约" });
   store.agentProducts.set("ap-2", { id: "ap-2", agentId: "agent-2", shopId: "shop-2", productType: "platform", platformProductId: "prod-1", ownProductReviewId: null, salePriceCents: 16_000n, status: "listed" });
+  store.agentProducts.set("ap-3", { id: "ap-3", agentId: "agent-3", shopId: "shop-3", productType: "platform", platformProductId: "prod-1", ownProductReviewId: null, salePriceCents: 18_800n, status: "listed", groupName: "三级演示" });
   store.rightsCodes.push(
     { codeId: "code-1", productId: "prod-code", code: "RIGHT-CODE-001", batchNo: "seed", status: "available", createdAt: new Date() },
     { codeId: "code-2", productId: "prod-code", code: "RIGHT-CODE-002", batchNo: "seed", status: "available", createdAt: new Date() }
@@ -1737,10 +2195,18 @@ function createMemoryStore(): MemoryStore {
   store.notifications.push({ id: "notice-1", agentId: "agent-1", type: "system", title: "V2 经营工具已开启", content: "可以使用店铺装修、批量选品、权益码自动履约和经营看板。", createdAt: new Date(), readAt: null });
   store.depositAccounts.set("agent-1", { agentId: "agent-1", requiredAmountCents: 50_000n, availableAmountCents: 50_000n, frozenAmountCents: 0n, deductedAmountCents: 0n, status: "paid" });
   store.depositAccounts.set("agent-2", { agentId: "agent-2", requiredAmountCents: 50_000n, availableAmountCents: 50_000n, frozenAmountCents: 0n, deductedAmountCents: 0n, status: "paid" });
+  store.depositAccounts.set("agent-3", { agentId: "agent-3", requiredAmountCents: 50_000n, availableAmountCents: 50_000n, frozenAmountCents: 0n, deductedAmountCents: 0n, status: "paid" });
   store.depositAccounts.set("agent-new", { agentId: "agent-new", requiredAmountCents: 50_000n, availableAmountCents: 0n, frozenAmountCents: 0n, deductedAmountCents: 0n, status: "pending_payment" });
   store.channelAuthorizations.push({ id: "channel-auth-1", firstTierAgentId: "agent-1", status: "active", reason: null, reviewedAt: new Date() });
+  store.channelAuthorizations.push({ id: "channel-auth-2", firstTierAgentId: "agent-2", status: "active", reason: null, reviewedAt: new Date() });
   store.channelRelations.push({ id: "channel-rel-1", firstTierAgentId: "agent-1", secondTierAgentId: "agent-2", status: "active", reason: null, reviewedAt: new Date(), activeUniqueKey: "second-tier:agent-2" });
+  store.channelRelations.push({ id: "channel-rel-2", firstTierAgentId: "agent-2", secondTierAgentId: "agent-3", status: "active", reason: "二级申请码演示", reviewedAt: new Date(), activeUniqueKey: "second-tier:agent-3" });
   store.channelProductOffers.push({ id: "channel-offer-1", channelRelationId: "channel-rel-1", platformProductId: "prod-1", resellSupplyPriceCents: 11_000n, status: "listed" });
+  store.channelProductOffers.push({ id: "channel-offer-2", channelRelationId: "channel-rel-2", platformProductId: "prod-1", resellSupplyPriceCents: 13_000n, status: "listed" });
+  store.inviteCodes.push(
+    { code: "TIER2-DEMO", ownerAgentId: "agent-1", ownerShopId: "shop-1", allowedTargetTier: "tier_2", maxUses: 10, usedCount: 1, status: "active", expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60_000), createdAt: new Date() },
+    { code: "TIER3-DEMO", ownerAgentId: "agent-2", ownerShopId: "shop-2", allowedTargetTier: "tier_3", maxUses: 10, usedCount: 1, status: "active", expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60_000), createdAt: new Date() }
+  );
   return store;
 }
 
@@ -1765,6 +2231,47 @@ function sum(values: bigint[]) {
 
 function getErrorMessage(error: unknown) {
   return error instanceof Error ? error.message : "unknown error";
+}
+
+function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+function resolveTestShopAccess(email: string): TestShopAccess | undefined {
+  const normalized = normalizeEmail(email);
+  if (normalized === "agent1@tosell.test") {
+    return {
+      userId: "member-agent-1",
+      role: "first_tier",
+      defaultShopId: "shop-platform",
+      visibleShopIds: ["shop-platform"]
+    };
+  }
+  if (normalized === "agent2@tosell.test") {
+    return {
+      userId: "member-agent-2",
+      role: "second_tier",
+      defaultShopId: "shop-1",
+      visibleShopIds: ["shop-1"]
+    };
+  }
+  if (normalized === "agent3@tosell.test") {
+    return {
+      userId: "member-agent-3",
+      role: "third_tier",
+      defaultShopId: "shop-2",
+      visibleShopIds: ["shop-2"]
+    };
+  }
+  return undefined;
+}
+
+function generateNumericCode(length: number): string {
+  let code = "";
+  for (let index = 0; index < length; index += 1) {
+    code += Math.floor(Math.random() * 10).toString();
+  }
+  return code;
 }
 
 export type RefundAllocationRequest = {
@@ -1814,6 +2321,31 @@ type DemoShop = {
   productGroups?: Array<{ name: string; agentProductIds: string[] }>;
 };
 
+type DemoUser = {
+  userId: string;
+  email: string;
+  displayName: string;
+  role: "member";
+  testAccess?: TestShopAccess;
+  createdAt: Date;
+  lastLoginAt: Date;
+};
+
+type TestShopAccess = {
+  userId: string;
+  role: "first_tier" | "second_tier" | "third_tier";
+  defaultShopId: string;
+  visibleShopIds: string[];
+};
+
+type EmailVerificationCode = {
+  email: string;
+  code: string;
+  purpose: "login";
+  expiresAt: Date;
+  createdAt: Date;
+};
+
 type DemoPlatformProduct = {
   id: string;
   name: string;
@@ -1852,8 +2384,18 @@ type DemoAgentProduct = {
   groupName?: string;
 };
 
-type SalesChannelType = "platform_self_operated" | "single_agent" | "two_tier";
+type SalesChannelType = "platform_self_operated" | "single_agent" | "two_tier" | "three_tier";
 type PaymentChannel = "wechat_miniprogram" | "wechat_h5_jsapi" | "wechat_h5" | "alipay_wap" | "mock";
+
+type MockPaymentSession = {
+  sessionId: string;
+  channelTradeNo: string;
+  orderNo: string;
+  amountCents: bigint;
+  status: "waiting" | "paid" | "expired";
+  expiresAt: Date;
+  createdAt: Date;
+};
 
 type DemoPlatformShopProduct = {
   id: string;
@@ -1961,15 +2503,21 @@ type SettlementSheet = {
 
 type TwoTierChannelSnapshot = {
   relationId: string;
+  downstreamRelationId?: string;
   firstTierAgentId: string;
   firstTierShopId: string;
   secondTierAgentId: string;
   secondTierShopId: string;
+  thirdTierAgentId?: string;
+  thirdTierShopId?: string;
   platformSupplyPriceCents: bigint;
   resellSupplyPriceCents: bigint;
+  firstResellSupplyPriceCents?: bigint;
+  secondResellSupplyPriceCents?: bigint;
   finalSalePriceCents: bigint;
   firstTierIncomeCents: bigint;
   secondTierIncomeCents: bigint;
+  thirdTierIncomeCents?: bigint;
 };
 
 type LedgerEntry = {
@@ -2030,6 +2578,18 @@ type ChannelProductOffer = {
   status: string;
 };
 
+type InviteCode = {
+  code: string;
+  ownerAgentId: string;
+  ownerShopId: string;
+  allowedTargetTier: "tier_2" | "tier_3";
+  maxUses: number;
+  usedCount: number;
+  status: "active" | "disabled" | "expired";
+  expiresAt: Date;
+  createdAt: Date;
+};
+
 type PaymentChannelConfig = {
   channel: PaymentChannel;
   enabled: boolean;
@@ -2076,6 +2636,10 @@ type MemoryStore = {
   channelAuthorizations: ChannelAuthorization[];
   channelRelations: ChannelRelation[];
   channelProductOffers: ChannelProductOffer[];
+  inviteCodes: InviteCode[];
+  emailVerificationCodes: Map<string, EmailVerificationCode>;
+  users: Map<string, DemoUser>;
+  mockPaymentSessions: Map<string, MockPaymentSession>;
   paymentChannelConfigs: PaymentChannelConfig[];
   pendingIncomeByAgent: Map<string, bigint>;
   payableIncomeByAgent: Map<string, bigint>;

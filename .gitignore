@@ -21,3 +21,4 @@ coverage/
 .env.local
 *.log
 .vercel
+.DS_Store

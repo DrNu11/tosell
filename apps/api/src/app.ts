@@ -32,19 +32,36 @@ export function buildApp() {
   app.get("/health", async () => services.health());
   app.get("/api/health", async () => services.health());
 
+  app.post("/api/auth/email-verification", async (request) => {
+    const body = z.object({ email: z.string().email() }).parse(request.body);
+    return services.sendEmailVerification(body);
+  });
+
+  app.post("/api/auth/email-login", async (request) => {
+    const body = z.object({
+      email: z.string().email(),
+      verificationCode: z.string().min(4)
+    }).parse(request.body);
+    return services.loginWithEmailVerification(body);
+  });
+
   app.get("/api/user/shops/:shopId", async (request) => {
     const { shopId } = z.object({ shopId: z.string() }).parse(request.params);
     return services.getPublicShop(shopId);
   });
 
+  app.get("/api/user/shop-access", async (request) => {
+    return services.getUserShopAccess(getOptionalUserActor(request));
+  });
+
   app.get("/api/user/shops/:shopId/products", async (request) => {
     const { shopId } = z.object({ shopId: z.string() }).parse(request.params);
-    return serializeBigInt(services.listShopProducts(shopId));
+    return serializeBigInt(services.listShopProducts(shopId, getOptionalUserActor(request)));
   });
 
   app.get("/api/user/products/:agentProductId", async (request) => {
     const { agentProductId } = z.object({ agentProductId: z.string() }).parse(request.params);
-    return serializeBigInt(services.getAgentProduct(agentProductId));
+    return serializeBigInt(services.getAgentProduct(agentProductId, getOptionalUserActor(request)));
   });
 
   app.post("/api/user/orders/quote", async (request) => {
@@ -85,6 +102,24 @@ export function buildApp() {
   app.get("/api/user/orders/:orderNo", async (request) => {
     const { orderNo } = z.object({ orderNo: z.string() }).parse(request.params);
     return serializeBigInt(services.getUserOrder(getUserActor(request), orderNo));
+  });
+
+  app.get("/api/public/orders/:orderNo", async (request) => {
+    const { orderNo } = z.object({ orderNo: z.string() }).parse(request.params);
+    return serializeBigInt(services.getPublicOrder(orderNo));
+  });
+
+  app.post("/api/user/payments/mock/session", async (request) => {
+    const body = z.object({
+      orderNo: z.string(),
+      amountCents: bigintString
+    }).parse(request.body);
+    return serializeBigInt(services.createMockPaymentSession(getUserActor(request), body));
+  });
+
+  app.post("/api/user/payments/mock/session/:sessionId/paid", async (request) => {
+    const { sessionId } = z.object({ sessionId: z.string() }).parse(request.params);
+    return serializeBigInt(services.markMockPaymentSessionPaid(getUserActor(request), { sessionId }));
   });
 
   app.post("/api/user/after-sales", async (request) => {
@@ -172,6 +207,29 @@ export function buildApp() {
   app.get("/api/agent/clawbacks", async (request) => serializeBigInt(services.listAgentClawbacks(getAgentActor(request))));
   app.get("/api/agent/deposit-transactions", async (request) => serializeBigInt(services.listAgentDepositTransactions(getAgentActor(request))));
   app.get("/api/agent/notifications", async (request) => serializeBigInt(services.listNotifications(getAgentActor(request))));
+
+  app.get("/api/agent/channels/context", async (request) => serializeBigInt(services.agentChannelContext(getAgentActor(request))));
+  app.get("/api/agent/channels/invite-codes", async (request) => serializeBigInt(services.listAgentInviteCodes(getAgentActor(request))));
+  app.post("/api/agent/channels/invite-codes", async (request) => {
+    const body = z.object({
+      targetTier: z.enum(["tier_2", "tier_3"]),
+      maxUses: z.number().int().positive().optional()
+    }).parse(request.body);
+    return serializeBigInt(services.createAgentInviteCode(getAgentActor(request), body));
+  });
+  app.post("/api/agent/channels/invite-codes/apply", async (request) => {
+    const body = z.object({ code: z.string() }).parse(request.body);
+    return serializeBigInt(services.applyAgentInviteCode(getAgentActor(request), body));
+  });
+  app.post("/api/agent/channels/offers", async (request) => {
+    const body = z.object({
+      downstreamAgentId: z.string(),
+      platformProductId: z.string(),
+      resellSupplyPriceCents: bigintString,
+      status: z.string().optional()
+    }).parse(request.body);
+    return serializeBigInt(services.upsertAgentChannelOffer(getAgentActor(request), body));
+  });
 
   app.post("/api/agent/notifications/:notificationId/read", async (request) => {
     const { notificationId } = z.object({ notificationId: z.string() }).parse(request.params);
@@ -439,6 +497,11 @@ function refundAllocationSchema() {
 
 function getUserActor(request: FastifyRequest): UserActor {
   return { role: "user", userId: requiredHeader(request, "x-user-id") };
+}
+
+function getOptionalUserActor(request: FastifyRequest): UserActor | undefined {
+  const value = request.headers["x-user-id"];
+  return typeof value === "string" && value.trim() ? { role: "user", userId: value } : undefined;
 }
 
 function getAgentActor(request: FastifyRequest): AgentActor {
